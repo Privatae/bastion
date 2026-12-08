@@ -125,18 +125,92 @@ func TestParseUfwStatus(t *testing.T) {
 	}
 }
 
+// A regular chain named input, as nft 1.x lists it (captured in a throwaway
+// network namespace): no `type ... hook ... policy` line, because it is on
+// no hook. Traffic reaches it only through a jump from another chain.
+const fxPubwallRegularChain = `table inet pubwall {
+	chain input {
+		tcp dport 22 accept
+		counter packets 0 bytes 0 drop
+	}
+}
+`
+
+// A chain named input attached to the forward hook (same capture).
+const fxPubwallInputOnForwardHook = `table inet pubwall {
+	chain input {
+		type filter hook forward priority filter; policy drop;
+	}
+}
+`
+
+// A regular chain whose comments carry hook words, as nft 1.1.6 lists it
+// (captured in a throwaway network namespace). Only the chain's own `type ...
+// hook ...` line says which hook it is on; a comment says nothing.
+const fxPubwallRegularChainHookWords = `table inet pubwall {
+	chain input {
+		comment "hook forward"
+		tcp dport 22 accept comment "hook input priority filter; policy drop;"
+	}
+}
+`
+
+// A base chain on the input hook with a chain comment ahead of its type line
+// and a non-default priority (same capture).
+const fxPubwallInputCommentedPriority = `table inet pubwall {
+	chain input {
+		comment "x"
+		type filter hook input priority filter + 10; policy drop;
+	}
+}
+`
+
 func TestParsePubwall(t *testing.T) {
 	cases := map[string]string{
-		fxPubwallDropTdrop:       "drop+tdrop",
-		fxPubwallDropBareCounter: "drop",
-		fxPubwallAcceptNoTdrop:   "accept",
-		fxPubwallForwardOnly:     "absent",
-		"":                       "absent",
+		fxPubwallDropTdrop:              "drop+tdrop",
+		fxPubwallDropBareCounter:        "drop",
+		fxPubwallAcceptNoTdrop:          "accept",
+		fxPubwallInputCommentedPriority: "drop",
 	}
 	for in, want := range cases {
-		if got := parsePubwall(in); got != want {
-			t.Fatalf("want %s got %s for:\n%s", want, got, in)
+		if got, why := parsePubwall(in); got != want || why != "" {
+			t.Fatalf("want %s got %s (why %q) for:\n%s", want, got, why, in)
 		}
+	}
+}
+
+// nft lists a chain only when it is there, so listed text is never "absent".
+// A chain the listing shows but that is not on the input hook may still
+// refuse traffic another chain jumps into it; that is "unknown", with why.
+func TestAListedChainOffTheInputHookIsUnknownNotAbsent(t *testing.T) {
+	cases := []struct {
+		name, in, wantWhy string
+	}{
+		{"regular chain, no policy line", fxPubwallRegularChain, "not attached to the input hook"},
+		{"regular chain whose comments carry hook words", fxPubwallRegularChainHookWords, "not attached to the input hook"},
+		{"chain on the forward hook", fxPubwallInputOnForwardHook, "forward hook"},
+		{"listing without the input chain", fxPubwallForwardOnly, "does not show the input chain"},
+		{"exit 0, nothing printed", "", "printed nothing"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, why := parsePubwall(c.in)
+			if got != "unknown" {
+				t.Fatalf("pubwall = %q, want unknown", got)
+			}
+			if !strings.Contains(why, c.wantWhy) {
+				t.Fatalf("why = %q, want it to say %q", why, c.wantWhy)
+			}
+			// A terminal drop in a chain off the input hook is not this wall's.
+			if strings.Contains(got, "tdrop") {
+				t.Fatalf("a drop off the input hook counted as the wall's: %q", got)
+			}
+		})
+	}
+	// And through the posture read the Host sees: value and why both arrive.
+	v, why := pubwallFrom([]byte(fxPubwallRegularChain), nil)
+	if v != "unknown" || why == "" {
+		t.Fatalf("pubwallFrom on a regular chain = %q, %q; want unknown with a why", v, why)
 	}
 }
 

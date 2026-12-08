@@ -95,7 +95,8 @@ var observeHave = func(name string) bool {
 //   - pubwall: `<policy>[+tdrop]` of the `inet pubwall input` chain;
 //     "absent" = nft says there is no such chain; "unknown" = the chain
 //     could not be read (no nft, no privilege, nft failed), with nft's own
-//     words in pubwall_why. "drop+tdrop" is the hardened shape;
+//     words in pubwall_why, or it is there but not on the input hook (a
+//     regular chain only a jump reaches), with that in pubwall_why. "drop+tdrop" is the hardened shape;
 //     "accept+tdrop" fails OPEN if the last rule is lost.
 //   - ssh22:   "scoped"/"unscoped"/"unknown" — whether tcp/22 is source-
 //     restricted; the WORST match wins (one bare accept = unscoped).
@@ -113,7 +114,8 @@ type hostPosture struct {
 	Ufw     string `json:"ufw"`
 	Pubwall string `json:"pubwall"`
 	// PubwallWhy is why pubwall reads "unknown": nft's first line of error,
-	// or that nft is not installed. Not on the beat; observe:host only.
+	// that nft is not installed, or that the chain nft listed is not on the
+	// input hook. Not on the beat; observe:host only.
 	PubwallWhy string  `json:"pubwall_why,omitempty"`
 	Ssh22      string  `json:"ssh22"`
 	F2b        string  `json:"f2b"`
@@ -161,23 +163,47 @@ func parseUfwStatus(out string) string {
 	return f[1]
 }
 
-var nftPolicyRe = regexp.MustCompile(`hook input.*policy ([a-z]+)`)
+// The hook and policy are read only from the chain's own `type <t> hook <h>
+// priority ...; policy <p>;` line, as nft lists a base chain. Anchored to that
+// line because a rule or chain comment can carry the same words: a regular
+// chain with `comment "hook input ... policy drop;"` is not a wall.
+var nftPolicyRe = regexp.MustCompile(`(?m)^\s*type [a-z]+ hook input .*policy ([a-z]+);`)
 var nftTerminalDropRe = regexp.MustCompile(`(?m)^\s+counter packets [0-9]+ bytes [0-9]+ drop`)
+var nftChainInputRe = regexp.MustCompile(`(?m)^\s*chain input \{`)
+var nftHookRe = regexp.MustCompile(`(?m)^\s*type [a-z]+ hook ([a-z_]+)`)
 
-// parsePubwall classifies the text of `nft list chain inet pubwall input`.
-// It reads ONE chain, not the table: an unconditional drop in forward/output
-// would otherwise count as this chain's terminal drop. Empty text (no table,
-// nft missing, chain renamed) is "absent" — the direction that raises a
-// finding rather than hiding one.
-func parsePubwall(chain string) string {
-	m := nftPolicyRe.FindStringSubmatch(chain)
-	if m == nil {
-		return "absent"
+// parsePubwall classifies the text of a SUCCESSFUL `nft list chain inet
+// pubwall input` (pubwallFrom has already turned a failed run into "absent"
+// or "unknown"). It reads ONE chain, not the table: an unconditional drop in
+// forward/output would otherwise count as this chain's terminal drop.
+//
+// A CHAIN NFT LISTED IS NEVER "ABSENT". nft exits 0 only when the chain is
+// there, and it prints a policy for every chain attached to a hook (accept
+// when none was set). So listed text with no `hook input ... policy` line is
+// a chain that exists but is not on the input hook: a regular chain, reached
+// only by a jump from some other chain, or one attached to another hook.
+// Whether it walls anything depends on rules this read does not see, so it
+// is "unknown", with why. Calling it "absent" told a Host there was no wall
+// at all, and a Host judging whether a listener is reachable read a port that
+// chain may refuse as open.
+func parsePubwall(chain string) (value, why string) {
+	if m := nftPolicyRe.FindStringSubmatch(chain); m != nil {
+		if nftTerminalDropRe.MatchString(chain) {
+			return m[1] + "+tdrop", ""
+		}
+		return m[1], ""
 	}
-	if nftTerminalDropRe.MatchString(chain) {
-		return m[1] + "+tdrop"
+	switch {
+	case strings.TrimSpace(chain) == "":
+		return "unknown", "nft listed the chain but printed nothing"
+	case !nftChainInputRe.MatchString(chain):
+		return "unknown", "nft's listing does not show the input chain"
 	}
-	return m[1]
+	if h := nftHookRe.FindStringSubmatch(chain); h != nil {
+		return "unknown", "the chain is attached to the " + h[1] + " hook, not input"
+	}
+	return "unknown", "the chain is not attached to the input hook (no policy line); " +
+		"what it refuses depends on another chain jumping to it"
 }
 
 // pubwallFrom reads one run of `nft list chain inet pubwall input`: its
@@ -191,7 +217,7 @@ func parsePubwall(chain string) string {
 // not there) is "absent"; any other failure is "unknown", with nft's words.
 func pubwallFrom(out []byte, err error) (value, why string) {
 	if err == nil {
-		return parsePubwall(string(out)), ""
+		return parsePubwall(string(out))
 	}
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {

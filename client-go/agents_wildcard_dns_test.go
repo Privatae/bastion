@@ -107,6 +107,97 @@ func TestALogShipperToAnEndpointAddressIsNotAModelClient(t *testing.T) {
 	}
 }
 
+// The whole path from the resolver to the label, four networks. Behind a
+// resolver that answers every name with the gateway, or only missing names
+// (the probe's case), neither syslog to the gateway on 514 nor an HTTPS call
+// to it makes a model client. Behind a normal resolver, a real call to a
+// provider on 443 still does. Behind a filter that points one provider's name
+// at the gateway (the port rule's case), syslog to the gateway still does not.
+// Each of the two wildcard-DNS rules is the only thing holding one of these cases.
+func TestResolverToLabelEndToEnd(t *testing.T) {
+	const gateway, provider = "192.0.2.1", "203.0.113.10"
+	normal := func(name string) ([]net.IP, error) {
+		if name == "api.anthropic.com" {
+			return []net.IP{net.ParseIP(provider)}, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	info := func(int) procDetail { return procDetail{User: "u", Cmdline: "/usr/bin/some-program"} }
+	noParent := func(int) int { return 1 }
+	conns := []connObs{
+		{PID: 1350, RemoteIP: gateway, RemotePort: 514},  // log shipping
+		{PID: 1351, RemoteIP: gateway, RemotePort: 443},  // anything HTTPS to the gateway
+		{PID: 2000, RemoteIP: provider, RemotePort: 443}, // a real model call
+	}
+	probes := []string{"no-such-name-1.com", "no-such-name-2.net"}
+
+	byPid := map[int]agentObs{}
+	mergeConnections(byPid, conns, buildLLMIPMap(llmEndpoints, everyNameIs(gateway), probes),
+		map[int]string{}, map[int]string{}, info, noParent)
+	if len(byPid) != 0 {
+		t.Fatalf("behind a catch-all resolver something was labelled a model client: %+v", byPid)
+	}
+
+	// The realistic catch-all: real names resolve to their own addresses, and
+	// only names with no real answer (here one provider's, and the probes) land
+	// on the gateway. One provider on the gateway is not a shared address, so
+	// only the probe keeps an HTTPS call to the gateway from being labelled.
+	hijacksMissing := func(name string) ([]net.IP, error) {
+		if name == "api.moonshot.cn" || name == "api.moonshot.ai" || containsStr(probes, name) {
+			return []net.IP{net.ParseIP(gateway)}, nil
+		}
+		for i, e := range llmEndpoints {
+			if e == name {
+				if name == "api.anthropic.com" {
+					return []net.IP{net.ParseIP(provider)}, nil
+				}
+				return []net.IP{net.IPv4(198, 51, 100, byte(i+1))}, nil
+			}
+		}
+		return []net.IP{net.ParseIP(gateway)}, nil
+	}
+	byPid = map[int]agentObs{}
+	mergeConnections(byPid, conns, buildLLMIPMap(llmEndpoints, hijacksMissing, probes),
+		map[int]string{}, map[int]string{}, info, noParent)
+	if a, ok := byPid[1351]; ok {
+		t.Fatalf("behind a resolver that answers missing names with the gateway, HTTPS to it was labelled: %+v", a)
+	}
+	if _, ok := byPid[2000]; !ok {
+		t.Fatalf("behind a resolver that answers missing names with the gateway, a real call was not labelled")
+	}
+
+	byPid = map[int]agentObs{}
+	mergeConnections(byPid, conns, buildLLMIPMap(llmEndpoints, normal, probes),
+		map[int]string{}, map[int]string{}, info, noParent)
+	if _, ok := byPid[1350]; ok {
+		t.Fatalf("syslog to the gateway was labelled a model client: %+v", byPid[1350])
+	}
+	if a, ok := byPid[2000]; !ok || a.Signature != "llm-client" || !containsStr(a.LLMEndpoints, "api.anthropic.com") {
+		t.Fatalf("a real call to a provider on 443 was not labelled, got %+v", byPid[2000])
+	}
+
+	// Behind a resolver that answers one provider's name with the gateway but
+	// not the probe names (a filter pointing that API at a block page), the
+	// gateway IS in the map, and only the port rule keeps syslog to it from
+	// being labelled a model client. (One provider: several unrelated ones on
+	// the gateway would be dropped as a shared address before the port rule.)
+	filtering := func(name string) ([]net.IP, error) {
+		if name == "api.anthropic.com" {
+			return []net.IP{net.ParseIP(gateway)}, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	cloud := buildLLMIPMap(llmEndpoints, filtering, probes)
+	if _, ok := cloud[gateway]; !ok {
+		t.Fatalf("the filtering resolver's gateway should be in the map for this case to test the port rule: %v", cloud)
+	}
+	byPid = map[int]agentObs{}
+	mergeConnections(byPid, conns[:1], cloud, map[int]string{}, map[int]string{}, info, noParent)
+	if a, ok := byPid[1350]; ok {
+		t.Fatalf("behind a filtering resolver, syslog to the gateway was labelled a model client: %+v", a)
+	}
+}
+
 // The probe names go to this network's resolver and the public TLD servers;
 // nothing in them may say which program asked, and each refresh asks fresh
 // names.
