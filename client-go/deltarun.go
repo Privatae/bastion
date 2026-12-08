@@ -189,6 +189,7 @@ func deltaCollectLive(digestOf func(string) (string, string)) (live []deltaLiveE
 		sight.Listeners = true
 		le, pids := baselineFromListeners(socks)
 		for i, e := range le {
+			e = listenerWithHolder(e, pids[i], procUser, procExe)
 			live = append(live, deltaLiveEntry{Entry: e, PIDs: pids[i]})
 		}
 	}

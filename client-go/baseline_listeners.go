@@ -109,6 +109,31 @@ func baselineEntryOfListener(s listenSocket) baselineEntry {
 	return e
 }
 
+// listenerWithHolder puts the account and the program of the process holding a
+// live listener on its entry, read from the first of its pids that answers.
+//
+// A listener finding used to arrive with no user and no program: the socket
+// table gives the holder's name and pid, and nothing looked the pid up, so the
+// person had to find the process on a separate row and match it by eye.
+//
+// DESCRIPTIVE, NEVER FINGERPRINTED. The fingerprint was computed by
+// baselineEntryOfListener from the bind point and the holder's name, and stays
+// exactly that: adding the user or the program to it would make every
+// listener in every existing accounting read as changed on the first pass
+// after an update. The program is the kernel's path for the pid (procExe), so
+// it is not something the process can claim for itself.
+func listenerWithHolder(e baselineEntry, pids []int, user, exe func(int) string) baselineEntry {
+	for _, pid := range pids {
+		u, x := user(pid), exe(pid)
+		if u == "" && x == "" {
+			continue
+		}
+		e.User, e.Exe = u, x
+		break
+	}
+	return e
+}
+
 // listenerOwnerUnknown is what stands in for a process this box could not read.
 // Spelled out rather than left empty for the reason baseline.go gives about
 // DigestNote: an absent field reads as "nothing there", and "I could not look"

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -474,6 +476,37 @@ var (
 	llmIPMu      sync.Mutex
 )
 
+// llmLookupIP is the resolver resolveLLMIPs asks. A variable so a test can
+// stand in a resolver that answers every name with one address.
+var llmLookupIP = net.LookupIP
+
+// llmProbeNames returns names that cannot exist, asked before the endpoint
+// list to find out whether this network's resolver answers EVERY name. Fresh
+// random labels each time, so no resolver can have cached a real answer for
+// them, under two different top-level domains.
+//
+// NOTHING IN THE NAME SAYS WHAT ASKED. The probes go to this network's
+// resolver and on to the public .com and .net servers, every time the map is
+// refreshed; a fixed word in them would tell anyone who can read those
+// queries that this machine runs this program. A bare random label is what
+// any program checking for a catch-all resolver sends.
+var llmProbeNames = func() []string {
+	label := func() string {
+		b := make([]byte, 10)
+		if _, err := rand.Read(b); err != nil {
+			return ""
+		}
+		return hex.EncodeToString(b)
+	}
+	var out []string
+	for _, tld := range []string{".com", ".net"} {
+		if l := label(); l != "" {
+			out = append(out, l+tld)
+		}
+	}
+	return out
+}
+
 // resolveLLMIPs resolves the endpoint list to an ip->hostname map, cached for 5 min.
 func resolveLLMIPs() map[string]string {
 	llmIPMu.Lock()
@@ -481,19 +514,81 @@ func resolveLLMIPs() map[string]string {
 	if llmIPCache != nil && time.Since(llmIPCacheAt) < 5*time.Minute {
 		return llmIPCache
 	}
-	m := map[string]string{}
-	for _, host := range llmEndpoints {
-		ips, err := net.LookupIP(host)
+	m := buildLLMIPMap(llmEndpoints, llmLookupIP, llmProbeNames())
+	llmIPCache = m
+	llmIPCacheAt = time.Now()
+	return m
+}
+
+// buildLLMIPMap is resolveLLMIPs without the cache: the endpoint hosts mapped
+// by address, keeping only the addresses that say something about the host.
+//
+// A RESOLVER THAT ANSWERS EVERY NAME MAKES THE MAP A LIE. A captive portal, a
+// sinkhole, some corporate resolvers and a lab gateway answer any name with
+// one address (often the gateway itself). Every endpoint then maps to that
+// one address, and every connection to it, whatever its purpose (log
+// shipping, ssh, a model forwarder), was labelled as talking to whichever
+// provider resolved last. A process named as an unrequested AI client is
+// offered for termination, so the cost of the lie is a person killing an
+// innocent program.
+//
+// Two rules, each sufficient on its own for the case it covers:
+//
+//   - An address a name that cannot exist resolves to is dropped. If the
+//     probes answer at all the resolver is answering everything, and the
+//     address it hands out says nothing about the name asked.
+//   - An address two unrelated providers both resolve to is dropped. It is a
+//     shared front (a CDN edge, or a resolver the probes did not catch), and
+//     a connection to it does not say which of them, or anything else, is
+//     being talked to. Two names of one provider (api.moonshot.cn and
+//     api.moonshot.ai) sharing an address is normal and is kept.
+func buildLLMIPMap(hosts []string, lookup func(string) ([]net.IP, error), probes []string) map[string]string {
+	wildcard := map[string]bool{}
+	for _, p := range probes {
+		ips, err := lookup(p)
 		if err != nil {
 			continue
 		}
 		for _, ip := range ips {
-			m[ip.String()] = host
+			wildcard[ip.String()] = true
 		}
 	}
-	llmIPCache = m
-	llmIPCacheAt = time.Now()
+	m := map[string]string{}
+	shared := map[string]bool{}
+	for _, host := range hosts {
+		ips, err := lookup(host)
+		if err != nil {
+			continue
+		}
+		for _, ip := range ips {
+			k := ip.String()
+			if wildcard[k] {
+				continue
+			}
+			if prev, ok := m[k]; ok {
+				if llmProvider(prev) != llmProvider(host) {
+					shared[k] = true
+				}
+				continue
+			}
+			m[k] = host
+		}
+	}
+	for k := range shared {
+		delete(m, k)
+	}
 	return m
+}
+
+// llmProvider is the label just left of the top-level domain: "moonshot" for
+// api.moonshot.cn and api.moonshot.ai alike. Enough to tell one provider's two
+// names from two providers; never used for anything a person reads.
+func llmProvider(host string) string {
+	labels := strings.Split(strings.TrimSuffix(host, "."), ".")
+	if len(labels) < 2 {
+		return host
+	}
+	return labels[len(labels)-2]
 }
 
 // buildHeartbeatBody marshals the heartbeat payload, now including the observed-agent snapshot.

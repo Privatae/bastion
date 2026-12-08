@@ -142,6 +142,7 @@ func readPosture(readOpts) (postureRead, error) {
 	p := readHostPosture()
 	if !r.AsAdmin {
 		p.Ufw, p.Pubwall, p.Input, p.Ssh22 = postureNeedsAdmin, postureNeedsAdmin, postureNeedsAdmin, postureNeedsAdmin
+		p.PubwallWhy = ""
 	}
 	r.Checks = &p
 	return r, nil
@@ -205,7 +206,11 @@ func postureLines(p hostPosture, asAdmin bool) []string {
 		case "accept":
 			add("pubwall (nftables): admits by default, with no rule that refuses at the end")
 		default:
-			unread("pubwall (nftables)", p.Pubwall)
+			why := p.Pubwall
+			if p.PubwallWhy != "" {
+				why += ": " + p.PubwallWhy
+			}
+			unread("pubwall (nftables)", why)
 		}
 		switch p.Input {
 		case "DROP", "REJECT":

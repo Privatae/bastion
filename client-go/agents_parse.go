@@ -502,6 +502,9 @@ func isLocalScope(addr string) bool {
 	return false
 }
 
+// llmCloudPort is the port every remote inference API in llmEndpoints answers on.
+const llmCloudPort = 443
+
 // classifyConn names the inference endpoint a connection is talking to, and
 // says whether that alone is enough to call an unknown process an agent.
 // Returns ("", false) when the connection is not inference traffic.
@@ -515,7 +518,12 @@ func isLocalScope(addr string) bool {
 //	suffix  port confidence — a trailing "?" marks an ambiguous port that only
 //	        corroborates and never promotes an unknown process.
 func classifyConn(c connObs, cloud map[string]string, strong, weak map[int]string) (string, bool) {
-	if host, ok := cloud[c.RemoteIP]; ok {
+	// A cloud endpoint is matched by address AND by the port its API answers
+	// on. Every host in llmEndpoints is an HTTPS API on 443; a connection to the
+	// same address on another port (syslog to :514, ssh to :22) is something
+	// else sharing the address, and naming it a model client is how an
+	// innocent process was offered for termination.
+	if host, ok := cloud[c.RemoteIP]; ok && c.RemotePort == llmCloudPort {
 		return host, true
 	}
 	where := c.RemoteIP

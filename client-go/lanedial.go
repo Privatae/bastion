@@ -73,9 +73,9 @@ func laneWSDialer(tlsCfg *tls.Config, dialHost func(ctx context.Context) (net.Co
 // laneHTTPTransport is the HTTP transport of a local pairing's requests (the
 // heartbeat, git credentials, store proposals, context pulls).
 func laneHTTPTransport(dialHost func(ctx context.Context) (net.Conn, error), tlsCfg *tls.Config) *http.Transport {
-	return &http.Transport{
+	return boundHostTransport(&http.Transport{
 		DialContext:     func(ctx context.Context, _, _ string) (net.Conn, error) { return dialHost(ctx) },
 		DialTLSContext:  laneTLSDial(dialHost, tlsCfg),
 		TLSClientConfig: tlsCfg.Clone(),
-	}
+	})
 }

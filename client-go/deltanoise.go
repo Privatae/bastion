@@ -177,7 +177,10 @@ func deltaFilter(events []deltaEvent, n deltaNoise, st *deltaState, now time.Tim
 		//    /usr/bin/python3 is packaged and is also how half the agents on
 		//    earth are started, which is exactly why this sets a tier instead
 		//    of dropping the row.
-		if pkg, ok := packaged[ev.Entry.Exe]; ok {
+		//    Processes only: a listener now carries its holder's program
+		//    (listenerWithHolder) so a person can read it, and a packaged
+		//    interpreter holding a new port says nothing about the port.
+		if pkg, ok := packaged[ev.Entry.Exe]; ok && ev.Entry.Kind != "listener" {
 			ev.Tier = tierKnown
 			ev.Evidence = append(ev.Evidence, evidence{Signal: "package-managed", Tier: tierVerified,
 				Value: "shipped by " + pkg + " and unmodified"})

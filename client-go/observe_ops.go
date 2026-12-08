@@ -92,9 +92,11 @@ var observeHave = func(name string) bool {
 // table read this unchanged.
 //   - ufw:     status word from `ufw status` line 1 ("active"/"inactive");
 //     "absent" = no binary; "unknown" = binary answered nothing.
-//   - pubwall: `<policy>[+tdrop]` of the `inet pubwall input` chain, or
-//     "absent". "drop+tdrop" is the hardened shape; "accept+tdrop"
-//     fails OPEN if the last rule is lost.
+//   - pubwall: `<policy>[+tdrop]` of the `inet pubwall input` chain;
+//     "absent" = nft says there is no such chain; "unknown" = the chain
+//     could not be read (no nft, no privilege, nft failed), with nft's own
+//     words in pubwall_why. "drop+tdrop" is the hardened shape;
+//     "accept+tdrop" fails OPEN if the last rule is lost.
 //   - ssh22:   "scoped"/"unscoped"/"unknown" — whether tcp/22 is source-
 //     restricted; the WORST match wins (one bare accept = unscoped).
 //   - f2b:     `systemctl is-active fail2ban` verbatim; "absent" = no systemctl.
@@ -108,18 +110,21 @@ var observeHave = func(name string) bool {
 //   - jrn:     seconds since the last journal line; -1 = could not read one.
 //   - puv:     first word of /run/privatae/post-upgrade-verify.status, or "absent".
 type hostPosture struct {
-	Ufw     string  `json:"ufw"`
-	Pubwall string  `json:"pubwall"`
-	Ssh22   string  `json:"ssh22"`
-	F2b     string  `json:"f2b"`
-	Input   string  `json:"input"`
-	Sec     int     `json:"sec"`
-	Load    float64 `json:"load"`
-	Cpus    int     `json:"cpus"`
-	Reboot  string  `json:"reboot"`
-	DiskPct int     `json:"diskpct"`
-	Jrn     int64   `json:"jrn"`
-	Puv     string  `json:"puv"`
+	Ufw     string `json:"ufw"`
+	Pubwall string `json:"pubwall"`
+	// PubwallWhy is why pubwall reads "unknown": nft's first line of error,
+	// or that nft is not installed. Not on the beat; observe:host only.
+	PubwallWhy string  `json:"pubwall_why,omitempty"`
+	Ssh22      string  `json:"ssh22"`
+	F2b        string  `json:"f2b"`
+	Input      string  `json:"input"`
+	Sec        int     `json:"sec"`
+	Load       float64 `json:"load"`
+	Cpus       int     `json:"cpus"`
+	Reboot     string  `json:"reboot"`
+	DiskPct    int     `json:"diskpct"`
+	Jrn        int64   `json:"jrn"`
+	Puv        string  `json:"puv"`
 	// Fields whose probe did not finish inside the op budget. String fields
 	// also read "timeout"; sec and jrn read -1, so this list is the only
 	// place that tells "timed out" from "could not read".
@@ -173,6 +178,42 @@ func parsePubwall(chain string) string {
 		return m[1] + "+tdrop"
 	}
 	return m[1]
+}
+
+// pubwallFrom reads one run of `nft list chain inet pubwall input`: its
+// stdout and its error as observeExec returned them.
+//
+// "NO CHAIN" AND "COULD NOT LOOK" ARE DIFFERENT ANSWERS. Both leave stdout
+// empty, and both used to read "absent", so a box whose bastion could not run
+// nft with the privilege to read the chain reported no wall, and a Host judging
+// whether a listener is reachable from the network read a firewalled port as
+// open. Only nft's own "No such file or directory" (the table or the chain is
+// not there) is "absent"; any other failure is "unknown", with nft's words.
+func pubwallFrom(out []byte, err error) (value, why string) {
+	if err == nil {
+		return parsePubwall(string(out)), ""
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		msg := strings.TrimSpace(string(ee.Stderr))
+		if strings.Contains(msg, "No such file or directory") {
+			return "absent", ""
+		}
+		if line, _, _ := strings.Cut(msg, "\n"); line != "" {
+			return "unknown", boundWhy(line)
+		}
+	}
+	return "unknown", boundWhy(err.Error())
+}
+
+// boundWhy keeps a tool's error line to a size a posture read can carry.
+func boundWhy(s string) string {
+	const max = 200
+	s = strings.TrimSpace(s)
+	if len(s) > max {
+		s = s[:max]
+	}
+	return s
 }
 
 var nftSSHAcceptRe = regexp.MustCompile(`dport (22|\{ ?22)`)

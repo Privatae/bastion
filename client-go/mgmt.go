@@ -315,9 +315,62 @@ func finishMgmtAccount(ws *websocket.Conn, verdict, why string, exit int) {
 	mgmtAudit(a.self, a.op, a.fam, verdict, why, exit, a.args, a.approval)
 }
 
-// refuseMgmt accounts for a refusal and then sends it: stderr + 126, the shape
-// every refusal on this lane has always had.
+// A REFUSAL FROM THIS MACHINE SAYS SO IN A FIELD, NOT ONLY IN WORDS.
+//
+// Every refusal on this lane is stderr plus exit 126, and a command that ran
+// and exited 126 sends exactly the same frames. So the Host could not tell
+// "this machine refused, nothing ran" from "it ran and failed" without
+// reading the words, and a Host that gives a person's one-time approval back
+// when nothing ran had to treat the machine's own refusal as a run.
+//
+// The marker is its own frame, 'N', sent after the words and before the exit:
+// {"refused_by":"machine","reason":<code>,"not_run":<bool>}. A Host that does
+// not know the frame skips it (it reads O, R and X and ignores the rest), so
+// an older Host sees what it always saw.
+//
+// not_run is true only for a refusal made before anything ran: the gates in
+// handleMgmtConnFor, which all decide before a handler or command starts and
+// before an approval is spent. A refusal from inside a handler carries
+// reason "handler" and not_run false, because a handler may have acted
+// before it refused, and a Host must not hand an approval back for that.
+type mgmtRefusal struct {
+	RefusedBy string `json:"refused_by"`
+	Reason    string `json:"reason"`
+	NotRun    bool   `json:"not_run"`
+}
+
+// mgmtRefusedByMachine is the only refused_by this program sends: the Host
+// names its own refusals itself.
+const mgmtRefusedByMachine = "machine"
+
+// The reason codes. One per gate, in the order handleMgmtConnFor asks them.
+const (
+	mgmtRefusedBadJob       = "bad-job"       // the frame did not parse
+	mgmtRefusedUnanchored   = "unanchored"    // a networked box with no anchor answers nothing
+	mgmtRefusedAnchorOnly   = "anchor-only"   // an op only the anchor host's pairing is answered
+	mgmtRefusedCaps         = "caps"          // the pairing holds no grant for the op's family, or it is switched off here
+	mgmtRefusedNotPermitted = "not-permitted" // no such op on this machine
+	mgmtRefusedNoRoot       = "unconfigured"  // the op's folder is not set up here
+	mgmtRefusedWriteGate    = "approval"      // a write with no live approval this machine verified, or the pairing's writes are held
+	mgmtRefusedHandler      = "handler"       // the op's own handler refused; it may have acted first
+)
+
+// mgmtRefusalFrame is the 'N' frame's payload.
+func mgmtRefusalFrame(reason string, notRun bool) []byte {
+	b, _ := json.Marshal(mgmtRefusal{RefusedBy: mgmtRefusedByMachine, Reason: reason, NotRun: notRun})
+	return b
+}
+
+// refuseMgmt is a refusal from inside an op's handler (refuseMgmtAt says why
+// that one is not marked not_run).
 func refuseMgmt(ws *websocket.Conn, why string) {
+	refuseMgmtAt(ws, mgmtRefusedHandler, why)
+}
+
+// refuseMgmtAt accounts for a refusal and then sends it: stderr, the marker,
+// and 126, the exit every refusal on this lane has always had. reason is one
+// of the codes above; every code but "handler" is a gate, so nothing ran.
+func refuseMgmtAt(ws *websocket.Conn, reason, why string) {
 	// The box's own notice of abuse (quarantine.go): every refusal goes on the
 	// ring; a refused WRITE from a named pairing counts toward closing that
 	// pairing's write lanes. Before the audit line so the two cannot disagree
@@ -327,6 +380,7 @@ func refuseMgmt(ws *websocket.Conn, why string) {
 	}
 	finishMgmtAccount(ws, auditRefused, why, 126)
 	sendMgmt(ws, 'R', []byte(why+"\n"))
+	sendMgmt(ws, 'N', mgmtRefusalFrame(reason, reason != mgmtRefusedHandler))
 	sendMgmtExit(ws, 126)
 }
 
@@ -434,7 +488,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 		// trace otherwise, and it is the first thing a tampered or mismatched
 		// host would produce.
 		beginMgmtAccount(ws, self, "", nil)
-		refuseMgmt(ws, "bad job")
+		refuseMgmtAt(ws, mgmtRefusedBadJob, "bad job")
 		return
 	}
 	beginMgmtAccount(ws, self, job.Op, job.Args)
@@ -448,7 +502,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 	// "", so "in no family" had to be refused here or it read as "allowed".
 	// capsAllowIn default-denies that case now, at every call site.)
 	if why := unanchoredNetworkedRefusal("op '" + job.Op + "'"); why != "" {
-		refuseMgmt(ws, why)
+		refuseMgmtAt(ws, mgmtRefusedUnanchored, why)
 		return
 	}
 	// Anchor-only ops (anchor.go): the pairing that IS the anchor host is the
@@ -456,7 +510,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 	// rotation. Everyone else is refused here, before any handler runs.
 	if strings.HasPrefix(job.Op, "pairing_") {
 		if a := currentAnchor(); a == nil || self == "" || a.AnchorHost != self {
-			refuseMgmt(ws, "refused: op '"+job.Op+"' is answered only on the anchor host's pairing")
+			refuseMgmtAt(ws, mgmtRefusedAnchorOnly, "refused: op '"+job.Op+"' is answered only on the anchor host's pairing")
 			return
 		}
 	}
@@ -476,7 +530,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 	// reach of the only host paired to it.
 	if job.Op == mgmtAuditFetchOp {
 		if why := anchorOnly(self, "op '"+job.Op+"'"); why != "" {
-			refuseMgmt(ws, why)
+			refuseMgmtAt(ws, mgmtRefusedAnchorOnly, why)
 			return
 		}
 	}
@@ -515,7 +569,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 		setMgmtAccountFamily(ws, fam)
 	}
 	if why := capsAllowIn(gateSelf, job.Op, fam); why != "" {
-		refuseMgmt(ws, why)
+		refuseMgmtAt(ws, mgmtRefusedCaps, why)
 		return
 
 	}
@@ -525,7 +579,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 	h, handled := handlerOps[job.Op]
 	argv, allowlisted := p8AllowedOps[job.Op]
 	if !handled && !allowlisted {
-		refuseMgmt(ws, "refused: op '"+job.Op+"' not permitted on this host")
+		refuseMgmtAt(ws, mgmtRefusedNotPermitted, "refused: op '"+job.Op+"' not permitted on this host")
 		return
 	}
 	root := ""
@@ -539,7 +593,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 				// A read (backup_list) finds the folder or not; only a
 				// backup op that writes creates it (writes.go opWrites).
 				if why := backupRootReady(self, root, opWrites(job.Op)); why != "" {
-					refuseMgmt(ws, why)
+					refuseMgmtAt(ws, mgmtRefusedNoRoot, why)
 					return
 				}
 			}
@@ -549,7 +603,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 			root = "-" // nothing to configure; the handler ignores it
 		}
 		if root == "" {
-			refuseMgmt(ws, h.unconfigured)
+			refuseMgmtAt(ws, mgmtRefusedNoRoot, h.unconfigured)
 			return
 		}
 	}
@@ -571,7 +625,7 @@ func handleMgmtConnFor(ws *websocket.Conn, self, ctxRoot, dcnDir, backupRoot str
 	// approval while a slow handler was still running.
 	approvalID, why := writeGate(gateSelf, dcnDir, job)
 	if why != "" {
-		refuseMgmt(ws, why)
+		refuseMgmtAt(ws, mgmtRefusedWriteGate, why)
 		return
 	}
 	if approvalID != "" {

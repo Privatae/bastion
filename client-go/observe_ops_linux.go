@@ -21,9 +21,9 @@ import (
 const observeHostSupported = true
 
 // textOf runs a fixed argv and returns its stdout and whether the op budget
-// ran out during it. stderr and a non-zero exit are not errors here: nft
-// with no such table exits 1 with nothing on stdout, and "" is what the
-// parser turns into "absent".
+// ran out during it. stderr and a non-zero exit are not errors here. A field
+// that has to tell "nothing there" from "could not look" calls observeExec
+// itself (pubwall, sec).
 func textOf(ctx context.Context, name string, args ...string) (string, bool) {
 	out, _ := observeExec(ctx, name, args...)
 	return string(out), ctx.Err() != nil
@@ -52,16 +52,23 @@ func readHostPosture() hostPosture {
 	}
 	nftTable := ""
 	if observeHave("nft") {
-		chain, late := textOf(ctx, "nft", "list", "chain", "inet", "pubwall", "input")
-		p.Pubwall = parsePubwall(chain)
-		if late {
-			p.Pubwall = "timeout"
+		// The error is read for THIS field, unlike textOf: an nft that could
+		// not read the chain is not a chain that is not there (pubwallFrom).
+		out, err := observeExec(ctx, "nft", "list", "chain", "inet", "pubwall", "input")
+		p.Pubwall, p.PubwallWhy = pubwallFrom(out, err)
+		if ctx.Err() != nil {
+			p.Pubwall, p.PubwallWhy = "timeout", ""
 			timedOut("pubwall")
 		}
+		var late bool
 		nftTable, late = textOf(ctx, "nft", "list", "table", "inet", "pubwall")
 		if late {
 			timedOut("ssh22")
 		}
+	} else {
+		// No nft binary is no way to look, not a look that found nothing:
+		// the kernel can hold the table whether or not nft is installed.
+		p.Pubwall, p.PubwallWhy = "unknown", "nft is not installed"
 	}
 	p.Ssh22 = parseSSH22(nftTable, ufwStatus, haveUfw)
 	if ctx.Err() != nil {

@@ -575,7 +575,7 @@ func runPairing(ctx context.Context, cfg *Config) error {
 			ServerName:   cfg.HostName, // SAN check against <handle>.host.privatae.ai
 		},
 	}
-	upstream := &http.Client{Transport: transport}
+	upstream := &http.Client{Transport: boundHostTransport(transport)}
 
 	// 2a. The extraction PULL path (contextpull.go). ctx_extract used to
 	//     take the document inline in the management frame, which caps a source
@@ -737,22 +737,13 @@ func runPairing(ctx context.Context, cfg *Config) error {
 				return
 			}
 			payload := heartbeatPayload(cfg, dev, hostname, wgPub)
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, hbURL, strings.NewReader(payload))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+cfg.Bearer)
-			if resp, err := upstream.Do(req); err == nil {
-				body, ok := readHeartbeatReply(resp)
-				resp.Body.Close()
-				if !ok {
-					return // a reply past its bound is no answer (lane_bounds.go)
-				}
+			// Bounded (hostbeat.go): a beat that hangs on a Host that went
+			// away would otherwise stop every later beat.
+			if body, status, ok := postBeat(ctx, upstream, hbURL, cfg.Bearer, payload); ok {
 				if ctx.Err() != nil {
 					return // the pairing stopped while this beat was out
 				}
-				if resp.StatusCode < 300 {
+				if status < 300 {
 					// last_ok per pairing (anchor.go): the anchor rotation's
 					// silence path reads this — 14 days with no 2xx from the
 					// anchor host lets root re-anchor without its consent.
@@ -992,25 +983,14 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 			if ctx.Err() != nil {
 				return
 			}
-			req, err := http.NewRequestWithContext(ctx, http.MethodPost, hbURL, strings.NewReader(heartbeatPayload(cfg, nil, hostname, wgPub)))
-			if err != nil {
-				return
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+cfg.Bearer)
-			resp, err := upstream.Do(req)
-			if err != nil {
-				return
-			}
-			body, ok := readHeartbeatReply(resp)
-			resp.Body.Close()
+			body, status, ok := postBeat(ctx, upstream, hbURL, cfg.Bearer, heartbeatPayload(cfg, nil, hostname, wgPub))
 			if !ok {
-				return // a reply past its bound is no answer (lane_bounds.go)
+				return // no reply, a late one, or one past its bound (hostbeat.go, lane_bounds.go)
 			}
 			if ctx.Err() != nil {
 				return // the pairing stopped while this beat was out
 			}
-			if resp.StatusCode < 300 {
+			if status < 300 {
 				recordPairingOK(cfg.HostName)
 				laneHoldFor(cfg.HostName).fromBeat(cfg.HostName, beatSaysQuarantined(body))
 			}
