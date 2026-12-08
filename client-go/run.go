@@ -502,6 +502,12 @@ func runPairing(ctx context.Context, cfg *Config) error {
 	if cfg.localTransport() {
 		return runUnixPairing(ctx, cfg)
 	}
+	// Everything this run starts ends when it returns, whatever the reason: a
+	// run the beat watchdog rebuilds (beatwatchdog.go) must not leave its lanes
+	// behind beside the new run's.
+	ctx, endRun := context.WithCancel(ctx)
+	defer endRun()
+	wd := newBeatWatchdog(beatInterval)
 
 	// 1. Userspace WireGuard (gVisor netstack): no TUN device, no root.
 	gwIP, err := netip.ParseAddr(cfg.BastionTunnelIP)
@@ -663,7 +669,10 @@ func runPairing(ctx context.Context, cfg *Config) error {
 			// A revoked pairing must give its port back: closing the listener is
 			// what makes runGitLane's Accept loop return.
 			stopGit := context.AfterFunc(ctx, func() { _ = gitLn.Close() })
-			defer stopGit()
+			// And any run that returns gives it back at once: a run the beat
+			// watchdog rebuilds returns with its context still live, and the
+			// new run listens on the same port.
+			defer func() { stopGit(); _ = gitLn.Close() }()
 			go func() {
 				wsURL := fmt.Sprintf("wss://%s:8443/bastion-git", cfg.HostName)
 				wsTLS := &tls.Config{RootCAs: caPool, Certificates: []tls.Certificate{cert}, ServerName: cfg.HostName}
@@ -740,6 +749,7 @@ func runPairing(ctx context.Context, cfg *Config) error {
 			// Bounded (hostbeat.go): a beat that hangs on a Host that went
 			// away would otherwise stop every later beat.
 			if body, status, ok := postBeat(ctx, upstream, hbURL, cfg.Bearer, payload); ok {
+				wd.answered()
 				if ctx.Err() != nil {
 					return // the pairing stopped while this beat was out
 				}
@@ -797,7 +807,7 @@ func runPairing(ctx context.Context, cfg *Config) error {
 		// Path failover BEFORE a ticked beat: if the current relay entry has gone
 		// dead (no handshake for RejectAfterTime) the beat could not reach the
 		// host anyway; move to the next candidate first, no platform round trip.
-		runBeatLoop(ctx, 60*time.Second, func() { rb.do(func() { maybeFailover(cfg, dev, startedAt) }) }, rb.run)
+		runBeatLoop(ctx, wd.every, func() { rb.do(func() { maybeFailover(cfg, dev, startedAt) }) }, rb.run)
 	}()
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: mux}
@@ -809,12 +819,28 @@ func runPairing(ctx context.Context, cfg *Config) error {
 		errc <- srv.ListenAndServe()
 	}()
 
+	return awaitRunEnd(ctx, srv, errc, wd.watch(ctx, wd.window()), beatDone)
+}
+
+// awaitRunEnd is how a pairing's run (runPairing, runUnixPairing) ends: its
+// context ends (shutdown, a stop or a revoke), its local control server fails,
+// or its beat watchdog fires (beatwatchdog.go).
+//
+// A watchdog stop does NOT wait for the heartbeat. The heartbeat may be what is
+// stuck, and the run must return for the supervisor to build it again; the
+// run's context ends as it returns, which ends the beat's request, and nothing
+// the beat brings back is written after that (retireRun). The local control
+// server is closed first so the new run can listen on the same address.
+func awaitRunEnd(ctx context.Context, srv *http.Server, errc <-chan error, silent <-chan error, beatDone <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
 		_ = srv.Close()
 		<-beatDone
 		return nil
 	case err := <-errc:
+		return err
+	case err := <-silent:
+		_ = srv.Close()
 		return err
 	}
 }
@@ -866,6 +892,10 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 	if !cfg.active() {
 		return errPairingNotActive
 	}
+	// As in runPairing: what this run starts ends when it returns.
+	ctx, endRun := context.WithCancel(ctx)
+	defer endRun()
+	wd := newBeatWatchdog(beatInterval)
 	// Before any lane: model management for this pairing (modelDaemonTarget)
 	// reaches only a model server on this machine, as the serve lane does.
 	defer markLocalPairing(cfg.HostName)()
@@ -935,7 +965,10 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 			logf("git proxy NOT started — %s: %v (lanes unaffected; free the port and restart)\n", cfg.GitProxyAddr, err)
 		} else {
 			stopGit := context.AfterFunc(ctx, func() { _ = gitLn.Close() })
-			defer stopGit()
+			// And any run that returns gives it back at once: a run the beat
+			// watchdog rebuilds returns with its context still live, and the
+			// new run listens on the same port.
+			defer func() { stopGit(); _ = gitLn.Close() }()
 			go runGitLane(gitLn, fmt.Sprintf("wss://%s:8443/bastion-git", cfg.HostName), laneTLS.Clone(), dialHost, cfg.Bearer)
 		}
 	}
@@ -987,6 +1020,7 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 			if !ok {
 				return // no reply, a late one, or one past its bound (hostbeat.go, lane_bounds.go)
 			}
+			wd.answered()
 			if ctx.Err() != nil {
 				return // the pairing stopped while this beat was out
 			}
@@ -1012,7 +1046,7 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 		rb.run()
 		// Every 60 s, and at once after a pairing on this box changes state
 		// (beatnow.go).
-		runBeatLoop(ctx, 60*time.Second, nil, rb.run)
+		runBeatLoop(ctx, wd.every, nil, rb.run)
 	}()
 
 	srv := &http.Server{Addr: cfg.ListenAddr, Handler: mux}
@@ -1021,14 +1055,7 @@ func runUnixPairing(ctx context.Context, cfg *Config) error {
 		logf("privatae-bastion up — lanes to %s over %s, local control on http://%s\n", cfg.HostName, lane, cfg.ListenAddr)
 		errc <- srv.ListenAndServe()
 	}()
-	select {
-	case <-ctx.Done():
-		_ = srv.Close()
-		<-beatDone
-		return nil
-	case err := <-errc:
-		return err
-	}
+	return awaitRunEnd(ctx, srv, errc, wd.watch(ctx, wd.window()), beatDone)
 }
 
 // heartbeatPayload is the body of one beat for the running pairing cfg; dev is
