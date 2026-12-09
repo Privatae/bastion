@@ -35,9 +35,11 @@ This fails on:
              nothing.
   entity-id  a reserved entity id, one that labels a person's Host, in
              entity-N, entity N, entity_id=N, "entity_id": N, entity id N,
-             Host N, Host #N or host-N form; examples and tests use 9000 and
-             up. The ids live outside the repository, one per line
-             (RESERVED_ENTITY_IDS_FILE, default
+             Host N, Host #N or host-N form, as the value of a name that holds
+             one (peer_entity_id=N, eid: N, owner=N), or as the first argument
+             after a database handle (approve_pairing(pool, N, ...)); examples
+             and tests use 9000 and up. The ids live outside the repository,
+             one per line (RESERVED_ENTITY_IDS_FILE, default
              /etc/privatae/reserved-entity-ids). Where that file is absent (a
              CI job) this class is skipped and the run says so; a file that
              holds no id, or a line that is not one, fails the run, since it
@@ -159,14 +161,47 @@ def load_reserved_ids(path: str = RESERVED_ENTITY_IDS_FILE):
     return tuple(ids), None
 
 
+# Names that hold a Host's id. The id names (eid, entity_id, host_id) may carry
+# a prefix (peer_entity_id, from_eid, _entity_id) but not letters or digits
+# before it, so a name that merely ends in "eid" is not one. The plain words
+# (entity, subject, owner...) must stand alone: max_per_entity is a count.
+_ID_NAMES = (r"(?:(?<![A-Za-z0-9])(?:eids?|entity_ids?|host_id)"
+             r"|(?<![A-Za-z0-9_])(?:entity|grantee|subject|issuer|owner|peer))")
+# How a value follows one of those names: name=, name: (a type may stand
+# between), or a quoted name as a key, a subscript or an argument pair
+# ("eid": N, d["entity_id"] == N, environ["ENTITY_ID"] = "N",
+# setenv("ENTITY_ID", "N"), setattr(x, "_entity_id", N)).
+_ID_VALUE = (r"(?:[\"']\]?\s*(?:==?|:|,)|(?:\s*:\s*[A-Za-z_][\w.\[\]]*)?\s*(?:==?|:))"
+             r"\s*[\[({]?\s*[\"']?")
+# A database handle: pool, conn, con, cur, cursor or db, dotted (bs._pool),
+# prefixed by words (admin_pool) or by a capitalised word (StubPool, FakeConn),
+# numbered or tagged (pool2, pool_c, db4), or a stub made in place (Pool(),
+# _Pool(True), FakePool(ROW)). A longer word (pool_size, context, config) and a
+# lower-case run-on (whirlpool, spool) are not one.
+_HANDLE = (r"(?:[A-Za-z_]\w*\.)*_*(?:[a-z][a-z0-9]*_)*(?-i:(?:[A-Z][a-z0-9]*)*(?=Pool|Conn|Cur|Db|DB))?"
+           r"(?:pool|conn|con|cursor|cur|db)(?:\d+[a-z]?|_[a-z]{0,2}\d?)?(?:\([^()\n]{0,80}\))?")
+
+
 def entity_id_pattern(ids):
-    """The entity-id class for these ids, or None (the class is off)."""
+    """The entity-id class for these ids, or None (the class is off). A reserved
+    id counts where the text says it is a Host's: next to a label (entity_id=,
+    Host #, host-), as the value of a name that holds one (eid=, peer_entity_id:,
+    grantee=, subject=, owner=, host_id=; a type may stand between the name and
+    the value; a quoted name may be a subscript or an argument pair:
+    environ["ENTITY_ID"] = "<id>", setattr(x, "_entity_id", <id>)), or as the
+    first argument after a database handle (approve_pairing(pool, <id>, ...),
+    f(bs._pool, <id>), a stub made in place such as f(Pool(), <id>), and a call
+    wrapped so the handle opens its own line). A bare number is not enough: $N
+    placeholders, slice bounds and counts would all match."""
     if not ids:
         return None
     alts = "|".join(str(i) for i in sorted(set(ids), key=lambda i: -len(str(i))))
-    return re.compile(
-        r"\b(?:entit(?:y|ies)(?:[-_ ]|_id\s*==?\s*|_id[\"']?\s*:\s*|\s+id\s+|\s+#)"
-        r"|Host\s+#?|host-)(?:%s)\b" % alts, re.I)
+    labelled = (r"\b(?:entit(?:y|ies)(?:[-_ ]|_id\s*==?\s*|_id[\"']?\s*:\s*|\s+id\s+|\s+#)"
+                r"|Host\s+#?|host-)")
+    named = _ID_NAMES + _ID_VALUE
+    after_handle = r"(?:\(|^)\s*" + _HANDLE + r"\s*,\s*"
+    return re.compile("(?:" + labelled + "|" + named + "|" + after_handle + ")(?:" + alts + r")\b", re.I)
+
 
 PROVENANCE = re.compile(
     r"\breal rows? (?:that|from|read|copied|taken|off)\b"
@@ -543,6 +578,22 @@ def self_test():
         ("entity-id", "kubectl -n entity-|9101 exec"), ("entity-id", "pod entity-|9101-0 restarted"),
         ("entity-id", "measured on Host #|9303"), ("entity-id", "gitea_user = 'host-|9101'"),
         ("entity-id", "entity id |9202 knocked"),
+        # A reserved id passed as a bare argument or as the value of a name that holds one.
+        ("entity-id", "await approve_pairing(pool, |9101, code)"), ("entity-id", "grant(self.pool,|9202)"),
+        ("entity-id", "revoke(conn, |9303)"), ("entity-id", "fetch(bs._pool, |9101)"),
+        ("entity-id", "        pool, |9202, \"desktop-01\","), ("entity-id", "revoke(pool2, |9303)"),
+        ("entity-id", "go(admin_pool, |9101)"), ("entity-id", "f(pool_c,|9202, x)"), ("entity-id", "load(db4, |9303)"),
+        ("entity-id", "load(eid=|9101)"), ("entity-id", "grantee=|9202,"), ("entity-id", "subject = |9303"),
+        ("entity-id", '{"eid": |9101}'), ("entity-id", "host_id='|9202'"), ("entity-id", "grant(peer_entity_id=|9303)"),
+        ("entity-id", "to_eid: |9101,"), ("entity-id", "bs._entity_id = |9202"), ("entity-id", "ENTITY = |9303"),
+        ("entity-id", "PEER: int = |9101"), ("entity-id", "make(owner=|9202)"), ("entity-id", "load(entity=|9303)"),
+        ("entity-id", "eids=[|9101, 9001]"), ("entity-id", 'slip(issuer=|9202, ops=())'),
+        # A quoted name as a subscript or an argument pair, and a stub pool made in place.
+        ("entity-id", 'os.environ["ENTITY_ID"] = "|9101"'), ("entity-id", "body['entity_id'] == |9202)"),
+        ("entity-id", 'setenv("OPERATOR_ENTITY_ID", "|9303")'), ("entity-id", "setattr(BS, '_entity_id', |9101)"),
+        ("entity-id", "eids={|9202}"), ("entity-id", "pg.approve_pairing(Pool(), |9303, S)"),
+        ("entity-id", "f(gw._Pool(), |9101)"), ("entity-id", "use(StubPool(rows=[]), |9202)"),
+        ("entity-id", "f(FakePool(ROW),|9303)"), ("entity-id", "run(_Pool(True), |9101, x)"),
         ("provenance", "the real| rows that fired on the Host"), ("provenance", "the REAL| row 9"),
         ("provenance", "verbatim| from the transcript"), ("provenance", "read| off entity 9001"),
         ("email", "mail ana.b@gm|ail.com today"), ("email", "x@proto|nmail.com"),
@@ -562,6 +613,14 @@ def self_test():
         "zorblax quent", "quilmar", "a vesk quilmar", "orvel prax tam", r"zorblax\nquent",
         "entity_id=91011", "entity_id=910", "entity 92021", "entity-9101x", "host-91012", "Host 9104",
         "entity-9310-0.svc", "the v0.9.9101 tag", "entity_id = <id>",
+        # A number that is not an id's own: placeholders, slices, other arguments, counts, longer words.
+        "WHERE id = $9101", "rows[:9202]", "buf[9303:]", "conn.execute(q, 9101)", "fetch(pool, 'x', 9202)",
+        "pool.fetchval(sql, 9303)", "range(9101)", "timeout=9202", "carpool, 9303 seats", "(whirlpool, 9101)",
+        "f(pool_size, 9202)", "render(context, 9303)", "load(config, 9101)", "f(pool, x, 9202)",
+        "max_per_entity: 9303", "entity_count=9101", "peers: 9202", "owners = 9303", "subject_line = 9101",
+        "Reid=9202", "rapid=9303", "eidetic = 9101", "issuer_url: 9202", "owner = other", "eid = n",
+        "(Whirlpool, 9101)", "f(Spool(), 9202)", "f(Pool(), x, 9303)", "f(pool_size(), 9101)", "(Contents(), 9202)",
+        "rows[eid] = 9303", "('owners', 9101)", "d['subject_line'] = 9202",
         "real rows in a throwaway container", "the real row replaces the echo",
         "returns the text verbatim", "ana@example.com", "a•••@gmail.com shows the first letter",
         "+1 415 555 0199", "+1|5555550100", "ids 2026091812345", "port 8800, 4096 MiB",
