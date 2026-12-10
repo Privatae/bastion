@@ -22,6 +22,43 @@ From 0.39.1 on, a heading marks a version *not published* or *held* once
 that is settled. The newest entries may not be published yet; the manifest
 says which version is. Older entries are not marked.
 
+## 0.64.0
+
+A connection to your Host that goes quiet mends itself, and what the bastion
+reports is more exact: who holds an open port, a firewall it could not read,
+a refusal by this machine, and which programs really talk to a model provider.
+
+- **A connection that went quiet repairs itself.** If your Host stops
+  answering the bastion's heartbeats for 8 minutes, the bastion rebuilds that
+  pairing's connection by itself, the way restarting the service does, and
+  the old connection's work is ended first so nothing runs twice. A Host that
+  restarts can no longer stop the heartbeat: connecting and each heartbeat
+  now have a time limit, and a heartbeat that runs out starts a fresh
+  connection. Silence is measured on a clock that does not jump when the
+  system clock is changed.
+- **Open ports say who holds them.** When the bastion reports a program
+  listening on a port, it now names the account and the program holding it,
+  so you no longer have to find the process yourself. A port you have
+  already accepted stays accepted.
+- **"Unknown" instead of a wrong "absent".** When the bastion cannot read a
+  firewall chain (no permission, or no `nft`), or the chain is not one it can
+  judge on its own, it reports the chain as unknown with the reason, instead
+  of as missing, so a Host is no longer told there is no firewall when the
+  bastion could not tell.
+- **A refusal is marked as a refusal.** When this machine refuses an
+  operation your Host asked for, the reply now carries a marker saying it was
+  refused here, why, and whether it was refused before anything ran, so a
+  Host can tell "refused here" from "ran and failed". A Host that does not
+  read the marker yet gets the same reply as before.
+- **No false model-provider names on networks that answer every name.** On a
+  network whose name server answers every name with one address (a captive
+  portal, some company networks), the bastion no longer labels a program as
+  talking to a model provider just from the address it got back, and no
+  longer offers to stop it. The test names it looks up to detect such a
+  network are random and say nothing about the machine.
+- **Source checks.** The personal-data check run on this source catches more
+  ways a test could carry a real Host's id.
+
 ## 0.63.1
 
 The same program as 0.63.0; its source is now publishable.
