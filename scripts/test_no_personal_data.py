@@ -166,7 +166,7 @@ def load_reserved_ids(path: str = RESERVED_ENTITY_IDS_FILE):
 # before it, so a name that merely ends in "eid" is not one. The plain words
 # (entity, subject, owner...) must stand alone: max_per_entity is a count.
 _ID_NAMES = (r"(?:(?<![A-Za-z0-9])(?:eids?|entity_ids?|host_id)"
-             r"|(?<![A-Za-z0-9_])(?:entity|grantee|subject|issuer|owner|peer))")
+             r"|(?<![A-Za-z0-9_])(?:entity|grantee|subject|issuer|owner|peer|voter))")
 # How a value follows one of those names: name=, name: (a type may stand
 # between), or a quoted name as a key, a subscript or an argument pair
 # ("eid": N, d["entity_id"] == N, environ["ENTITY_ID"] = "N",
@@ -186,7 +186,7 @@ def entity_id_pattern(ids):
     """The entity-id class for these ids, or None (the class is off). A reserved
     id counts where the text says it is a Host's: next to a label (entity_id=,
     Host #, host-), as the value of a name that holds one (eid=, peer_entity_id:,
-    grantee=, subject=, owner=, host_id=; a type may stand between the name and
+    grantee=, subject=, owner=, voter=, host_id=; a type may stand between the name and
     the value; a quoted name may be a subscript or an argument pair:
     environ["ENTITY_ID"] = "<id>", setattr(x, "_entity_id", <id>)), or as the
     first argument after a database handle (approve_pairing(pool, <id>, ...),
@@ -588,6 +588,7 @@ def self_test():
         ("entity-id", "to_eid: |9101,"), ("entity-id", "bs._entity_id = |9202"), ("entity-id", "ENTITY = |9303"),
         ("entity-id", "PEER: int = |9101"), ("entity-id", "make(owner=|9202)"), ("entity-id", "load(entity=|9303)"),
         ("entity-id", "eids=[|9101, 9001]"), ("entity-id", 'slip(issuer=|9202, ops=())'),
+        ("entity-id", '{"ballot": "7", "voter": |9303}'), ("entity-id", "vote(voter=|9101, choice=1)"),
         # A quoted name as a subscript or an argument pair, and a stub pool made in place.
         ("entity-id", 'os.environ["ENTITY_ID"] = "|9101"'), ("entity-id", "body['entity_id'] == |9202)"),
         ("entity-id", 'setenv("OPERATOR_ENTITY_ID", "|9303")'), ("entity-id", "setattr(BS, '_entity_id', |9101)"),
@@ -619,6 +620,7 @@ def self_test():
         "f(pool_size, 9202)", "render(context, 9303)", "load(config, 9101)", "f(pool, x, 9202)",
         "max_per_entity: 9303", "entity_count=9101", "peers: 9202", "owners = 9303", "subject_line = 9101",
         "Reid=9202", "rapid=9303", "eidetic = 9101", "issuer_url: 9202", "owner = other", "eid = n",
+        "voters: 9303", "voter_count = 9101",
         "(Whirlpool, 9101)", "f(Spool(), 9202)", "f(Pool(), x, 9303)", "f(pool_size(), 9101)", "(Contents(), 9202)",
         "rows[eid] = 9303", "('owners', 9101)", "d['subject_line'] = 9202",
         "real rows in a throwaway container", "the real row replaces the echo",
